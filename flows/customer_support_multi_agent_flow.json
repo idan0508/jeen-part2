@@ -1,0 +1,513 @@
+{
+  "data": {
+    "edges": [],
+    "nodes": [
+      {
+        "data": {
+          "id": "CustomComponent-lwN7k",
+          "node": {
+            "base_classes": [
+              "Message"
+            ],
+            "beta": false,
+            "conditional_paths": [],
+            "custom_fields": {},
+            "description": "Read-only SQL lookup on the support_requests table. Send exactly ONE PostgreSQL SELECT (WITH ... SELECT is allowed). Table support_requests columns: id, customer_name, email, category, priority ('High' | 'Medium' | 'Low'), status ('Open' | 'In Progress' | 'Closed'), created_at. Returns JSON with status ok | empty | rejected | error.",
+            "display_name": "Guarded SQL Query",
+            "documentation": "",
+            "edited": true,
+            "field_order": [
+              "database_url",
+              "query",
+              "max_rows",
+              "timeout_ms"
+            ],
+            "frozen": false,
+            "icon": "database",
+            "legacy": false,
+            "lf_version": "1.13.4",
+            "metadata": {
+              "code_hash": "a61c2f4fe7cb",
+              "component_class_name": "GuardedSQLQueryComponent",
+              "dependencies": {
+                "dependencies": [
+                  {
+                    "name": "lfx",
+                    "version": "1.13.4"
+                  },
+                  {
+                    "name": "psycopg2",
+                    "version": "2.9.13"
+                  }
+                ],
+                "total_dependencies": 2
+              },
+              "module": "custom_components.guarded_sql_query"
+            },
+            "minimized": false,
+            "output_types": [],
+            "outputs": [
+              {
+                "allows_loop": false,
+                "cache": true,
+                "display_name": "Result",
+                "group_outputs": false,
+                "hidden": null,
+                "loop_types": null,
+                "method": "run_query",
+                "name": "result",
+                "options": null,
+                "required_inputs": null,
+                "selected": "Message",
+                "tool_mode": true,
+                "types": [
+                  "Message"
+                ],
+                "value": "__UNDEFINED__"
+              }
+            ],
+            "pinned": false,
+            "template": {
+              "_type": "Component",
+              "code": {
+                "advanced": true,
+                "api_editable": false,
+                "dynamic": true,
+                "fileTypes": [],
+                "file_path": "",
+                "info": "",
+                "list": false,
+                "load_from_db": false,
+                "multiline": true,
+                "name": "code",
+                "password": false,
+                "placeholder": "",
+                "required": true,
+                "show": true,
+                "title_case": false,
+                "type": "code",
+                "value": "\"\"\"Guarded SQL Query - a read-only SQL tool for Langflow agents (Langflow 1.13.x).\r\n\r\nWhy a custom tool instead of the built-in \"SQL Database\" component:\r\n  * The built-in component executes whatever SQL the LLM writes. Database-side settings such as\r\n    read-only mode or statement_timeout can be switched off by the caller with a plain `SET`.\r\n  * Its SSRF guard blocks loopback hosts by default, so it cannot reach a local PostgreSQL.\r\n\r\nDefense in depth (three layers):\r\n  1. Tool-side validation (this file): exactly one SELECT / WITH...SELECT statement; keywords and\r\n     system functions are checked only AFTER string literals are masked, so text values such as\r\n     'Delete account' are never blocked. Anything ambiguous is rejected (fail closed).\r\n  2. Tool-controlled execution: the connection itself is opened read-only with a statement timeout\r\n     set at connection start-up. The LLM cannot change them because `SET` never passes layer 1.\r\n  3. Database: the connecting role only has SELECT on support_requests (see db/init).\r\n\r\nThe tool never raises. It always returns a JSON message:\r\n  {\"status\": \"ok\" | \"empty\" | \"rejected\" | \"error\", ...}\r\nso the agent can reason about every outcome and the Langflow trace shows a readable Tool Output.\r\n\r\nThis file is self-contained on purpose: paste it into a Langflow \"Custom Component\".\r\n\"\"\"\r\n\r\nfrom __future__ import annotations\r\n\r\nimport json\r\nimport re\r\nfrom typing import Any\r\n\r\nfrom lfx.custom.custom_component.component import Component\r\nfrom lfx.io import IntInput, MultilineInput, Output, SecretStrInput\r\nfrom lfx.schema.message import Message\r\n\r\n# --------------------------------------------------------------------------------------------\r\n# Layer 1 - query validation\r\n# --------------------------------------------------------------------------------------------\r\n\r\nMAX_QUERY_CHARS = 4000\r\nALLOWED_FIRST_KEYWORDS = frozenset({\"select\", \"with\"})\r\n\r\n# Checked as whole words, outside string literals.\r\nFORBIDDEN_KEYWORDS = frozenset(\r\n    {\r\n        # data / schema modification\r\n        \"insert\", \"update\", \"delete\", \"merge\", \"upsert\", \"truncate\",\r\n        \"drop\", \"alter\", \"create\", \"comment\", \"refresh\", \"reindex\", \"cluster\", \"vacuum\", \"analyze\",\r\n        \"into\",  # SELECT ... INTO creates a table\r\n        # privileges, session and transaction control\r\n        \"grant\", \"revoke\", \"set\", \"reset\", \"discard\",\r\n        \"begin\", \"start\", \"commit\", \"rollback\", \"savepoint\", \"release\", \"transaction\",\r\n        # procedural / dynamic execution\r\n        \"do\", \"call\", \"execute\", \"exec\", \"prepare\", \"deallocate\",\r\n        # file / server side effects and locking\r\n        \"copy\", \"import\", \"load\", \"lock\", \"share\", \"nowait\", \"listen\", \"notify\", \"unlisten\", \"checkpoint\",\r\n    }\r\n)\r\n\r\n# System functions and catalogs: pg_* (pg_sleep, pg_read_file, pg_catalog...), large objects,\r\n# dblink, set_config, *_to_xml (can execute a nested query string), information_schema.\r\nFORBIDDEN_IDENTIFIERS = re.compile(\r\n    r\"\\b(pg_\\w+|lo_\\w+|dblink\\w*|set_config|\\w+_to_xml\\w*|information_schema)\\b\",\r\n    re.IGNORECASE,\r\n)\r\n\r\n\r\ndef _mask_string_literals(sql: str) -> str:\r\n    \"\"\"Replace every single-quoted literal with '' so its content is never inspected.\r\n\r\n    Handles the SQL-standard escape '' inside a literal. Raises ValueError on an unterminated\r\n    literal. Backslash escapes (E'...') are deliberately not interpreted: a query that relies on\r\n    them is cut differently and ends up rejected (fail closed), never accepted by mistake.\r\n    \"\"\"\r\n    out: list[str] = []\r\n    i, n = 0, len(sql)\r\n    while i < n:\r\n        if sql[i] != \"'\":\r\n            out.append(sql[i])\r\n            i += 1\r\n            continue\r\n        j = i + 1\r\n        while True:\r\n            if j >= n:\r\n                msg = \"unterminated string literal\"\r\n                raise ValueError(msg)\r\n            if sql[j] == \"'\":\r\n                if j + 1 < n and sql[j + 1] == \"'\":  # escaped quote ''\r\n                    j += 2\r\n                    continue\r\n                break\r\n            j += 1\r\n        out.append(\"''\")\r\n        i = j + 1\r\n    return \"\".join(out)\r\n\r\n\r\ndef validate_select_query(sql: str) -> tuple[bool, str, str]:\r\n    \"\"\"Return (is_valid, rejection_reason, query_to_execute).\"\"\"\r\n    if not sql or not sql.strip():\r\n        return False, \"empty query\", \"\"\r\n    if len(sql) > MAX_QUERY_CHARS:\r\n        return False, f\"query longer than {MAX_QUERY_CHARS} characters\", \"\"\r\n\r\n    query = sql.strip()\r\n    try:\r\n        masked = _mask_string_literals(query)\r\n    except ValueError as exc:\r\n        return False, str(exc), \"\"\r\n\r\n    if '\"' in masked:\r\n        return False, \"double-quoted identifiers are not allowed\", \"\"\r\n    if \"$\" in masked:\r\n        return False, \"dollar-quoting and positional parameters are not allowed\", \"\"\r\n    if \"--\" in masked or \"/*\" in masked:\r\n        return False, \"SQL comments are not allowed\", \"\"\r\n\r\n    # A single optional trailing semicolon is tolerated; any other semicolon means 2+ statements.\r\n    if masked.endswith(\";\"):\r\n        masked = masked[:-1].rstrip()\r\n        query = query[:-1].rstrip()\r\n    if \";\" in masked:\r\n        return False, \"only a single statement is allowed\", \"\"\r\n\r\n    first = re.match(r\"\\s*([A-Za-z_]\\w*)\", masked)\r\n    if not first or first.group(1).lower() not in ALLOWED_FIRST_KEYWORDS:\r\n        return False, \"only SELECT queries (optionally starting with WITH) are allowed\", \"\"\r\n\r\n    words = {w.lower() for w in re.findall(r\"[A-Za-z_]\\w*\", masked)}\r\n    bad = sorted(words & FORBIDDEN_KEYWORDS)\r\n    if bad:\r\n        return False, \"forbidden keyword(s): \" + \", \".join(b.upper() for b in bad), \"\"\r\n\r\n    hit = FORBIDDEN_IDENTIFIERS.search(masked)\r\n    if hit:\r\n        return False, f\"forbidden function or catalog: {hit.group(0)}\", \"\"\r\n\r\n    return True, \"\", query\r\n\r\n\r\n# --------------------------------------------------------------------------------------------\r\n# Layer 2 - tool-controlled execution\r\n# --------------------------------------------------------------------------------------------\r\n\r\ndef _first_line(text: str) -> str:\r\n    return (text or \"\").strip().splitlines()[0] if (text or \"\").strip() else \"\"\r\n\r\n\r\ndef run_guarded_query(database_url: str, sql: str, max_rows: int = 50, timeout_ms: int = 5000) -> dict[str, Any]:\r\n    \"\"\"Validate and execute a query. Never raises; always returns a JSON-serializable dict.\"\"\"\r\n    ok, reason, query = validate_select_query(sql)\r\n    if not ok:\r\n        return {\r\n            \"status\": \"rejected\",\r\n            \"reason\": reason,\r\n            \"message\": \"The SQL guard rejected this query. Send exactly one read-only SELECT on \"\r\n            \"support_requests, without comments, semicolons inside the query, or system functions.\",\r\n        }\r\n\r\n    if not database_url or not database_url.startswith((\"postgresql://\", \"postgres://\")):\r\n        return {\r\n            \"status\": \"error\",\r\n            \"error_type\": \"configuration_error\",\r\n            \"message\": \"The database connection is not configured (a PostgreSQL URL is required).\",\r\n        }\r\n\r\n    try:\r\n        import psycopg2\r\n        import psycopg2.errors\r\n    except ImportError:\r\n        return {\r\n            \"status\": \"error\",\r\n            \"error_type\": \"configuration_error\",\r\n            \"message\": \"The PostgreSQL driver (psycopg2) is not installed in the Langflow environment.\",\r\n        }\r\n\r\n    conn = None\r\n    try:\r\n        conn = psycopg2.connect(\r\n            database_url,\r\n            connect_timeout=5,\r\n            application_name=\"langflow-guarded-sql\",\r\n            # Set by the tool at connection start-up - not changeable by the LLM's query.\r\n            options=f\"-c default_transaction_read_only=on -c statement_timeout={int(timeout_ms)}\",\r\n        )\r\n        conn.set_session(readonly=True, autocommit=False)\r\n        with conn.cursor() as cur:\r\n            cur.execute(query)  # no parameters -> psycopg2 does not interpret '%' (LIKE '%x%' is safe)\r\n            columns = [d.name for d in cur.description or []]\r\n            rows = cur.fetchmany(max_rows + 1)\r\n        conn.rollback()\r\n    except psycopg2.errors.QueryCanceled:\r\n        return {\r\n            \"status\": \"error\",\r\n            \"error_type\": \"timeout\",\r\n            \"message\": f\"The query exceeded the {int(timeout_ms)} ms time limit. Simplify or narrow it.\",\r\n        }\r\n    except (psycopg2.errors.InsufficientPrivilege, psycopg2.errors.ReadOnlySqlTransaction) as exc:\r\n        return {\r\n            \"status\": \"error\",\r\n            \"error_type\": \"permission_denied\",\r\n            \"message\": \"The database denied this operation: \" + _first_line(exc.pgerror or str(exc)),\r\n        }\r\n    except psycopg2.OperationalError as exc:\r\n        return {\r\n            \"status\": \"error\",\r\n            \"error_type\": \"connection_error\",\r\n            \"message\": \"The support database is unavailable right now. \" + _first_line(str(exc)),\r\n        }\r\n    except psycopg2.Error as exc:\r\n        return {\r\n            \"status\": \"error\",\r\n            \"error_type\": \"query_error\",\r\n            \"message\": \"The query is invalid: \" + _first_line(exc.pgerror or str(exc)),\r\n        }\r\n    finally:\r\n        if conn is not None:\r\n            conn.close()\r\n\r\n    truncated = len(rows) > max_rows\r\n    records = [dict(zip(columns, row)) for row in rows[:max_rows]]\r\n    if not records:\r\n        return {\r\n            \"status\": \"empty\",\r\n            \"row_count\": 0,\r\n            \"columns\": columns,\r\n            \"rows\": [],\r\n            \"message\": \"The query ran successfully but matched no rows.\",\r\n        }\r\n    return {\r\n        \"status\": \"ok\",\r\n        \"row_count\": len(records),\r\n        \"truncated\": truncated,\r\n        \"columns\": columns,\r\n        \"rows\": records,\r\n    }\r\n\r\n\r\n# --------------------------------------------------------------------------------------------\r\n# Langflow component\r\n# --------------------------------------------------------------------------------------------\r\n\r\nclass GuardedSQLQueryComponent(Component):\r\n    display_name = \"Guarded SQL Query\"\r\n    description = (\r\n        \"Read-only SQL lookup on the support_requests table. Send exactly ONE PostgreSQL SELECT \"\r\n        \"(WITH ... SELECT is allowed). Table support_requests columns: id, customer_name, email, \"\r\n        \"category, priority ('High' | 'Medium' | 'Low'), status ('Open' | 'In Progress' | 'Closed'), \"\r\n        \"created_at. Returns JSON with status ok | empty | rejected | error.\"\r\n    )\r\n    icon = \"database\"\r\n    name = \"GuardedSQLQuery\"\r\n\r\n    inputs = [\r\n        SecretStrInput(\r\n            name=\"database_url\",\r\n            display_name=\"Database URL\",\r\n            info=\"Select the SUPPORT_DB_URL global variable (read-only database role).\",\r\n            required=True,\r\n        ),\r\n        MultilineInput(\r\n            name=\"query\",\r\n            display_name=\"SQL Query\",\r\n            info=\"A single read-only SELECT statement on support_requests.\",\r\n            tool_mode=True,\r\n            required=True,\r\n        ),\r\n        IntInput(name=\"max_rows\", display_name=\"Max Rows\", value=50, advanced=True),\r\n        IntInput(name=\"timeout_ms\", display_name=\"Statement Timeout (ms)\", value=5000, advanced=True),\r\n    ]\r\n\r\n    outputs = [\r\n        Output(display_name=\"Result\", name=\"result\", method=\"run_query\"),\r\n    ]\r\n\r\n    def run_query(self) -> Message:\r\n        url = self.database_url\r\n        url = url.get_secret_value() if hasattr(url, \"get_secret_value\") else (url or \"\")\r\n        max_rows = min(max(int(self.max_rows or 50), 1), 200)\r\n        timeout_ms = min(max(int(self.timeout_ms or 5000), 100), 30000)\r\n\r\n        payload = run_guarded_query(url, self.query or \"\", max_rows=max_rows, timeout_ms=timeout_ms)\r\n        self.status = payload\r\n        return Message(text=json.dumps(payload, default=str, ensure_ascii=False))\r\n"
+              },
+              "database_url": {
+                "_input_type": "SecretStrInput",
+                "advanced": false,
+                "api_editable": false,
+                "display_name": "Database URL",
+                "dynamic": false,
+                "info": "Select the SUPPORT_DB_URL global variable (read-only database role).",
+                "input_types": [],
+                "load_from_db": false,
+                "name": "database_url",
+                "override_skip": false,
+                "password": true,
+                "placeholder": "",
+                "required": true,
+                "show": true,
+                "title_case": false,
+                "track_in_telemetry": false,
+                "type": "str",
+                "value": ""
+              },
+              "max_rows": {
+                "_input_type": "IntInput",
+                "advanced": true,
+                "api_editable": false,
+                "display_name": "Max Rows",
+                "dynamic": false,
+                "info": "",
+                "list": false,
+                "list_add_label": "Add More",
+                "name": "max_rows",
+                "override_skip": false,
+                "placeholder": "",
+                "required": false,
+                "show": true,
+                "title_case": false,
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "track_in_telemetry": true,
+                "type": "int",
+                "value": 50
+              },
+              "query": {
+                "_input_type": "MultilineInput",
+                "advanced": false,
+                "ai_enabled": false,
+                "api_editable": false,
+                "copy_field": false,
+                "display_name": "SQL Query",
+                "dynamic": false,
+                "info": "A single read-only SELECT statement on support_requests.",
+                "input_types": [
+                  "Message"
+                ],
+                "list": false,
+                "list_add_label": "Add More",
+                "load_from_db": false,
+                "multiline": true,
+                "name": "query",
+                "override_skip": false,
+                "password": false,
+                "placeholder": "",
+                "required": true,
+                "show": true,
+                "title_case": false,
+                "tool_mode": true,
+                "trace_as_input": true,
+                "trace_as_metadata": true,
+                "track_in_telemetry": false,
+                "type": "str",
+                "value": "SELECT customer_name, status FROM support_requests WHERE priority = 'High'"
+              },
+              "timeout_ms": {
+                "_input_type": "IntInput",
+                "advanced": true,
+                "api_editable": false,
+                "display_name": "Statement Timeout (ms)",
+                "dynamic": false,
+                "info": "",
+                "list": false,
+                "list_add_label": "Add More",
+                "name": "timeout_ms",
+                "override_skip": false,
+                "placeholder": "",
+                "required": false,
+                "show": true,
+                "title_case": false,
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "track_in_telemetry": true,
+                "type": "int",
+                "value": 5000
+              }
+            },
+            "tool_mode": false
+          },
+          "showNode": true,
+          "type": "GuardedSQLQuery"
+        },
+        "dragging": false,
+        "id": "CustomComponent-lwN7k",
+        "measured": {
+          "height": 401,
+          "width": 320
+        },
+        "position": {
+          "x": -107.42896611473684,
+          "y": -0.45729129707167715
+        },
+        "selected": false,
+        "type": "genericNode"
+      },
+      {
+        "data": {
+          "id": "CustomComponent-1HkSY",
+          "node": {
+            "base_classes": [
+              "Message"
+            ],
+            "beta": false,
+            "conditional_paths": [],
+            "custom_fields": {},
+            "description": "Send ONE email through Gmail. recipient_type='customer' sends to the single address in `to`; recipient_type='escalation' sends to the internal support-team mailbox (leave `to` empty). Returns JSON with status sent | rejected | error.",
+            "display_name": "Gmail Send Email",
+            "documentation": "",
+            "edited": true,
+            "field_order": [
+              "gmail_user",
+              "gmail_app_password",
+              "escalation_email",
+              "recipient_type",
+              "to",
+              "subject",
+              "body",
+              "timeout_s"
+            ],
+            "frozen": false,
+            "icon": "mail",
+            "legacy": false,
+            "lf_version": "1.13.4",
+            "metadata": {
+              "code_hash": "5b96b99223a3",
+              "component_class_name": "GmailSendEmailComponent",
+              "dependencies": {
+                "dependencies": [
+                  {
+                    "name": "lfx",
+                    "version": "1.13.4"
+                  }
+                ],
+                "total_dependencies": 1
+              },
+              "module": "custom_components.gmail_send_email"
+            },
+            "minimized": false,
+            "output_types": [],
+            "outputs": [
+              {
+                "allows_loop": false,
+                "cache": true,
+                "display_name": "Result",
+                "group_outputs": false,
+                "hidden": null,
+                "loop_types": null,
+                "method": "send_email",
+                "name": "result",
+                "options": null,
+                "required_inputs": null,
+                "selected": "Message",
+                "tool_mode": true,
+                "types": [
+                  "Message"
+                ],
+                "value": "__UNDEFINED__"
+              }
+            ],
+            "pinned": false,
+            "template": {
+              "_type": "Component",
+              "body": {
+                "_input_type": "MultilineInput",
+                "advanced": false,
+                "ai_enabled": false,
+                "api_editable": false,
+                "copy_field": false,
+                "display_name": "Body",
+                "dynamic": false,
+                "info": "Plain-text email body.",
+                "input_types": [
+                  "Message"
+                ],
+                "list": false,
+                "list_add_label": "Add More",
+                "load_from_db": false,
+                "multiline": true,
+                "name": "body",
+                "override_skip": false,
+                "password": false,
+                "placeholder": "",
+                "required": false,
+                "show": true,
+                "title_case": false,
+                "tool_mode": true,
+                "trace_as_input": true,
+                "trace_as_metadata": true,
+                "track_in_telemetry": false,
+                "type": "str",
+                "value": "This is a test"
+              },
+              "code": {
+                "advanced": true,
+                "api_editable": false,
+                "dynamic": true,
+                "fileTypes": [],
+                "file_path": "",
+                "info": "",
+                "list": false,
+                "load_from_db": false,
+                "multiline": true,
+                "name": "code",
+                "password": false,
+                "placeholder": "",
+                "required": true,
+                "show": true,
+                "title_case": false,
+                "type": "code",
+                "value": "\"\"\"Gmail Send Email - a guarded email tool for Langflow agents (Langflow 1.13.x).\r\n\r\nSends one email through Gmail SMTP (smtp.gmail.com:465, SSL) using a Gmail App Password.\r\n\r\nDesign:\r\n  * The agent fills only: recipient_type ('customer' | 'escalation'), to, subject, body.\r\n    All four are required=False on purpose: missing values are validated here and returned as\r\n    a structured JSON rejection, instead of a raw framework error before this code runs.\r\n  * Credentials and the escalation mailbox come from Global Variables and are never visible\r\n    to the agent: GMAIL_USER, GMAIL_APP_PASSWORD, ESCALATION_EMAIL.\r\n  * recipient_type='escalation' always sends to ESCALATION_EMAIL and ignores `to` (it may be\r\n    empty), so the agent cannot redirect an escalation; the output does not reveal that address.\r\n  * Validation before any network call: a single recipient, a valid address format, reserved\r\n    test domains blocked (RFC 2606 / RFC 6761: example.com, *.test, *.invalid ...), non-empty\r\n    subject/body with length limits, and no line breaks in the subject (header injection).\r\n  * The tool never raises. It always returns a JSON message:\r\n        {\"status\": \"sent\" | \"rejected\" | \"error\", ...}\r\n    and never includes the password in any output.\r\n\r\nThis file is self-contained on purpose: paste it into a Langflow \"Custom Component\".\r\n\"\"\"\r\n\r\nfrom __future__ import annotations\r\n\r\nimport json\r\nimport re\r\nimport smtplib\r\nimport socket\r\nimport ssl\r\nfrom email.message import EmailMessage\r\nfrom typing import Any\r\n\r\nfrom lfx.custom.custom_component.component import Component\r\nfrom lfx.io import DropdownInput, IntInput, MessageTextInput, MultilineInput, Output, SecretStrInput\r\nfrom lfx.schema.message import Message\r\n\r\nSMTP_HOST = \"smtp.gmail.com\"\r\nSMTP_PORT = 465\r\nMAX_SUBJECT_CHARS = 200\r\nMAX_BODY_CHARS = 10000\r\nRECIPIENT_TYPES = (\"customer\", \"escalation\")\r\n\r\nEMAIL_RE = re.compile(r\"^[A-Za-z0-9._%+\\-]+@[A-Za-z0-9\\-]+(\\.[A-Za-z0-9\\-]+)*\\.[A-Za-z]{2,}$\")\r\nRESERVED_DOMAINS = (\"example.com\", \"example.net\", \"example.org\")\r\nRESERVED_TLDS = (\"example\", \"test\", \"invalid\", \"localhost\")\r\n\r\n\r\n# --------------------------------------------------------------------------------------------\r\n# Validation (no network)\r\n# --------------------------------------------------------------------------------------------\r\n\r\ndef _is_reserved_domain(address: str) -> bool:\r\n    domain = address.rsplit(\"@\", 1)[-1].lower()\r\n    if domain in RESERVED_DOMAINS or any(domain.endswith(\".\" + d) for d in RESERVED_DOMAINS):\r\n        return True\r\n    return domain.rsplit(\".\", 1)[-1] in RESERVED_TLDS\r\n\r\n\r\ndef _reject(code: str, message: str) -> dict[str, Any]:\r\n    return {\"status\": \"rejected\", \"error_code\": code, \"message\": message}\r\n\r\n\r\ndef validate_email_request(\r\n    recipient_type: str, to: str, subject: str, body: str, escalation_email: str\r\n) -> tuple[dict[str, Any] | None, str]:\r\n    \"\"\"Return (rejection_payload_or_None, resolved_recipient_address).\"\"\"\r\n    rtype = (recipient_type or \"\").strip().lower()\r\n    if rtype not in RECIPIENT_TYPES:\r\n        return _reject(\"invalid_recipient_type\", \"recipient_type must be 'customer' or 'escalation'.\"), \"\"\r\n\r\n    if rtype == \"escalation\":\r\n        # `to` is intentionally ignored: escalations always go to the configured team mailbox.\r\n        resolved = (escalation_email or \"\").strip()\r\n        if not resolved or not EMAIL_RE.match(resolved):\r\n            return {\r\n                \"status\": \"error\",\r\n                \"error_code\": \"configuration_error\",\r\n                \"message\": \"The escalation mailbox is not configured.\",\r\n            }, \"\"\r\n    else:\r\n        resolved = (to or \"\").strip()\r\n        if not resolved:\r\n            return _reject(\"missing_recipient\", \"A customer email address is required.\"), \"\"\r\n        if re.search(r\"[,;\\s]\", resolved):\r\n            return _reject(\"multiple_recipients\", \"Exactly one recipient address is allowed.\"), \"\"\r\n        if not EMAIL_RE.match(resolved):\r\n            return _reject(\"invalid_email\", f\"'{resolved}' is not a valid email address.\"), \"\"\r\n        if _is_reserved_domain(resolved):\r\n            return _reject(\r\n                \"reserved_domain\",\r\n                f\"'{resolved}' uses a reserved test domain and cannot receive email.\",\r\n            ), \"\"\r\n\r\n    subject = subject or \"\"\r\n    if not subject.strip():\r\n        return _reject(\"empty_subject\", \"The email subject is empty.\"), \"\"\r\n    if \"\\r\" in subject or \"\\n\" in subject:\r\n        return _reject(\"invalid_subject\", \"The subject must be a single line.\"), \"\"\r\n    if len(subject) > MAX_SUBJECT_CHARS:\r\n        return _reject(\"subject_too_long\", f\"The subject exceeds {MAX_SUBJECT_CHARS} characters.\"), \"\"\r\n\r\n    if not (body or \"\").strip():\r\n        return _reject(\"empty_body\", \"The email body is empty.\"), \"\"\r\n    if len(body) > MAX_BODY_CHARS:\r\n        return _reject(\"body_too_long\", f\"The email body exceeds {MAX_BODY_CHARS} characters.\"), \"\"\r\n\r\n    return None, resolved\r\n\r\n\r\n# --------------------------------------------------------------------------------------------\r\n# Sending\r\n# --------------------------------------------------------------------------------------------\r\n\r\ndef send_guarded_email(\r\n    gmail_user: str,\r\n    app_password: str,\r\n    escalation_email: str,\r\n    recipient_type: str,\r\n    to: str,\r\n    subject: str,\r\n    body: str,\r\n    timeout_s: int = 15,\r\n    smtp_host: str = SMTP_HOST,\r\n    smtp_port: int = SMTP_PORT,\r\n) -> dict[str, Any]:\r\n    \"\"\"Validate and send one email. Never raises; always returns a JSON-serializable dict.\"\"\"\r\n    rejection, recipient = validate_email_request(recipient_type, to, subject, body, escalation_email)\r\n    if rejection:\r\n        return rejection\r\n\r\n    sender = (gmail_user or \"\").strip()\r\n    password = (app_password or \"\").replace(\" \", \"\").strip()  # Google displays app passwords in groups\r\n    if not sender or not password:\r\n        return {\r\n            \"status\": \"error\",\r\n            \"error_code\": \"configuration_error\",\r\n            \"message\": \"The Gmail sender credentials are not configured.\",\r\n        }\r\n\r\n    rtype = recipient_type.strip().lower()\r\n    shown_recipient = \"support team mailbox\" if rtype == \"escalation\" else recipient\r\n\r\n    msg = EmailMessage()\r\n    msg[\"From\"] = sender\r\n    msg[\"To\"] = recipient\r\n    msg[\"Subject\"] = subject.strip()\r\n    msg.set_content(body)\r\n\r\n    def _error(code: str, message: str) -> dict[str, Any]:\r\n        return {\"status\": \"error\", \"error_code\": code, \"recipient_type\": rtype, \"to\": shown_recipient,\r\n                \"message\": message}\r\n\r\n    try:\r\n        with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=timeout_s, context=ssl.create_default_context()) as smtp:\r\n            smtp.login(sender, password)\r\n            smtp.send_message(msg)\r\n    except smtplib.SMTPAuthenticationError:\r\n        return _error(\"auth_failed\", \"Gmail rejected the sender credentials (check GMAIL_USER / GMAIL_APP_PASSWORD).\")\r\n    except smtplib.SMTPRecipientsRefused:\r\n        return _error(\"recipient_refused\", \"Gmail refused the recipient address.\")\r\n    except (smtplib.SMTPSenderRefused, smtplib.SMTPDataError):\r\n        return _error(\"send_rejected\", \"Gmail rejected the message.\")\r\n    except (socket.timeout, TimeoutError):\r\n        return _error(\"timeout\", \"The connection to Gmail timed out.\")\r\n    except smtplib.SMTPException as exc:\r\n        return _error(\"smtp_error\", f\"Gmail SMTP error: {type(exc).__name__}.\")\r\n    except OSError as exc:\r\n        return _error(\"network_error\", f\"Could not reach the Gmail server ({type(exc).__name__}).\")\r\n\r\n    return {\r\n        \"status\": \"sent\",\r\n        \"recipient_type\": rtype,\r\n        \"to\": shown_recipient,\r\n        \"subject\": subject.strip(),\r\n        \"message\": \"The email was sent successfully.\",\r\n    }\r\n\r\n\r\n# --------------------------------------------------------------------------------------------\r\n# Langflow component\r\n# --------------------------------------------------------------------------------------------\r\n\r\nclass GmailSendEmailComponent(Component):\r\n    display_name = \"Gmail Send Email\"\r\n    description = (\r\n        \"Send ONE email through Gmail. recipient_type='customer' sends to the single address in `to`; \"\r\n        \"recipient_type='escalation' sends to the internal support-team mailbox (leave `to` empty). \"\r\n        \"Returns JSON with status sent | rejected | error.\"\r\n    )\r\n    icon = \"mail\"\r\n    name = \"GmailSendEmail\"\r\n\r\n    inputs = [\r\n        # Operator-configured secrets (Global Variables) - never filled by the agent.\r\n        SecretStrInput(name=\"gmail_user\", display_name=\"Gmail User\", info=\"Select GMAIL_USER.\", required=True),\r\n        SecretStrInput(\r\n            name=\"gmail_app_password\", display_name=\"Gmail App Password\", info=\"Select GMAIL_APP_PASSWORD.\",\r\n            required=True,\r\n        ),\r\n        SecretStrInput(\r\n            name=\"escalation_email\", display_name=\"Escalation Email\", info=\"Select ESCALATION_EMAIL.\",\r\n            required=True,\r\n        ),\r\n        # Agent-filled fields - required=False on purpose; validated in code (structured rejection).\r\n        DropdownInput(\r\n            name=\"recipient_type\",\r\n            display_name=\"Recipient Type\",\r\n            options=list(RECIPIENT_TYPES),\r\n            value=\"customer\",\r\n            info=\"'customer' = send to `to`; 'escalation' = send to the support-team mailbox.\",\r\n            tool_mode=True,\r\n            required=False,\r\n        ),\r\n        MessageTextInput(\r\n            name=\"to\",\r\n            display_name=\"To\",\r\n            info=\"Customer email address. Required for 'customer'; leave empty for 'escalation'.\",\r\n            tool_mode=True,\r\n            required=False,\r\n        ),\r\n        MessageTextInput(\r\n            name=\"subject\", display_name=\"Subject\", info=\"Single-line subject.\", tool_mode=True, required=False\r\n        ),\r\n        MultilineInput(name=\"body\", display_name=\"Body\", info=\"Plain-text email body.\", tool_mode=True, required=False),\r\n        IntInput(name=\"timeout_s\", display_name=\"Timeout (s)\", value=15, advanced=True),\r\n    ]\r\n\r\n    outputs = [\r\n        Output(display_name=\"Result\", name=\"result\", method=\"send_email\"),\r\n    ]\r\n\r\n    @staticmethod\r\n    def _secret(value: Any) -> str:\r\n        return value.get_secret_value() if hasattr(value, \"get_secret_value\") else (value or \"\")\r\n\r\n    def send_email(self) -> Message:\r\n        payload = send_guarded_email(\r\n            gmail_user=self._secret(self.gmail_user),\r\n            app_password=self._secret(self.gmail_app_password),\r\n            escalation_email=self._secret(self.escalation_email),\r\n            recipient_type=self.recipient_type or \"\",\r\n            to=self.to or \"\",\r\n            subject=self.subject or \"\",\r\n            body=self.body or \"\",\r\n            timeout_s=min(max(int(self.timeout_s or 15), 3), 60),\r\n        )\r\n        self.status = payload\r\n        return Message(text=json.dumps(payload, ensure_ascii=False))\r\n"
+              },
+              "escalation_email": {
+                "_input_type": "SecretStrInput",
+                "advanced": false,
+                "api_editable": false,
+                "display_name": "Escalation Email",
+                "dynamic": false,
+                "info": "Select ESCALATION_EMAIL.",
+                "input_types": [],
+                "load_from_db": false,
+                "name": "escalation_email",
+                "override_skip": false,
+                "password": true,
+                "placeholder": "",
+                "required": true,
+                "show": true,
+                "title_case": false,
+                "track_in_telemetry": false,
+                "type": "str",
+                "value": ""
+              },
+              "gmail_app_password": {
+                "_input_type": "SecretStrInput",
+                "advanced": false,
+                "api_editable": false,
+                "display_name": "Gmail App Password",
+                "dynamic": false,
+                "info": "Select GMAIL_APP_PASSWORD.",
+                "input_types": [],
+                "load_from_db": false,
+                "name": "gmail_app_password",
+                "override_skip": false,
+                "password": true,
+                "placeholder": "",
+                "required": true,
+                "show": true,
+                "title_case": false,
+                "track_in_telemetry": false,
+                "type": "str",
+                "value": ""
+              },
+              "gmail_user": {
+                "_input_type": "SecretStrInput",
+                "advanced": false,
+                "api_editable": false,
+                "display_name": "Gmail User",
+                "dynamic": false,
+                "info": "Select GMAIL_USER.",
+                "input_types": [],
+                "load_from_db": false,
+                "name": "gmail_user",
+                "override_skip": false,
+                "password": true,
+                "placeholder": "",
+                "required": true,
+                "show": true,
+                "title_case": false,
+                "track_in_telemetry": false,
+                "type": "str",
+                "value": ""
+              },
+              "recipient_type": {
+                "_input_type": "DropdownInput",
+                "advanced": false,
+                "api_editable": false,
+                "combobox": false,
+                "dialog_inputs": {},
+                "display_name": "Recipient Type",
+                "dynamic": false,
+                "external_options": {},
+                "info": "'customer' = send to `to`; 'escalation' = send to the support-team mailbox.",
+                "name": "recipient_type",
+                "options": [
+                  "customer",
+                  "escalation"
+                ],
+                "options_metadata": [],
+                "override_skip": false,
+                "placeholder": "",
+                "required": false,
+                "show": true,
+                "title_case": false,
+                "toggle": false,
+                "tool_mode": true,
+                "trace_as_metadata": true,
+                "track_in_telemetry": true,
+                "type": "str",
+                "value": "customer"
+              },
+              "subject": {
+                "_input_type": "MessageTextInput",
+                "advanced": false,
+                "api_editable": false,
+                "display_name": "Subject",
+                "dynamic": false,
+                "info": "Single-line subject.",
+                "input_types": [
+                  "Message"
+                ],
+                "list": false,
+                "list_add_label": "Add More",
+                "load_from_db": false,
+                "name": "subject",
+                "override_skip": false,
+                "placeholder": "",
+                "required": false,
+                "show": true,
+                "title_case": false,
+                "tool_mode": true,
+                "trace_as_input": true,
+                "trace_as_metadata": true,
+                "track_in_telemetry": false,
+                "type": "str",
+                "value": "Test escalation from Langflow"
+              },
+              "timeout_s": {
+                "_input_type": "IntInput",
+                "advanced": true,
+                "api_editable": false,
+                "display_name": "Timeout (s)",
+                "dynamic": false,
+                "info": "",
+                "list": false,
+                "list_add_label": "Add More",
+                "name": "timeout_s",
+                "override_skip": false,
+                "placeholder": "",
+                "required": false,
+                "show": true,
+                "title_case": false,
+                "tool_mode": false,
+                "trace_as_metadata": true,
+                "track_in_telemetry": true,
+                "type": "int",
+                "value": 15
+              },
+              "to": {
+                "_input_type": "MessageTextInput",
+                "advanced": false,
+                "api_editable": false,
+                "display_name": "To",
+                "dynamic": false,
+                "info": "Customer email address. Required for 'customer'; leave empty for 'escalation'.",
+                "input_types": [
+                  "Message"
+                ],
+                "list": false,
+                "list_add_label": "Add More",
+                "load_from_db": false,
+                "name": "to",
+                "override_skip": false,
+                "placeholder": "",
+                "required": false,
+                "show": true,
+                "title_case": false,
+                "tool_mode": true,
+                "trace_as_input": true,
+                "trace_as_metadata": true,
+                "track_in_telemetry": false,
+                "type": "str",
+                "value": "john@example.com"
+              }
+            },
+            "tool_mode": false
+          },
+          "showNode": true,
+          "type": "GmailSendEmail"
+        },
+        "dragging": false,
+        "id": "CustomComponent-1HkSY",
+        "measured": {
+          "height": 781,
+          "width": 320
+        },
+        "position": {
+          "x": 235.63541731588873,
+          "y": 34.632065210893984
+        },
+        "selected": true,
+        "type": "genericNode"
+      }
+    ],
+    "viewport": {
+      "x": 306.07836613314737,
+      "y": 10.82981437345245,
+      "zoom": 0.9229145069530345
+    }
+  },
+  "description": "Customer Support Multi-Agent Flow",
+  "endpoint_name": null,
+  "id": "1bfc32f0-56ef-4e3e-9ca8-83cfcf0cf4e2",
+  "is_component": false,
+  "last_tested_version": "1.13.4",
+  "locked": false,
+  "name": "Customer Support Multi-Agent Flow",
+  "tags": []
+}

@@ -1,0 +1,10 @@
+# Langflow runtime for Part 2 (Python install, not Desktop).
+# Versions pinned to what was verified to resolve on Windows / Python 3.13 (2026-11-27).
+#
+# Why 1.13.4 and not Desktop 1.13.0: Desktop 1.13.0 bundles lfx-ibm 0.3.0, which pins
+# ibm-db==3.2.9 - a version later removed from PyPI - so its environment can no longer be rebuilt.
+# langflow 1.13.4 resolves to lfx-ibm 0.3.2 -> ibm-db 3.3.0.
+langflow==1.13.4
+
+# PostgreSQL driver for the custom SQL tool (SQLAlchemy is bundled with Langflow, a driver is not).
+psycopg2-binary==2.9.13
