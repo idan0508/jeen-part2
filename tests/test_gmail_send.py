@@ -48,10 +48,14 @@ class FakeSMTP:
     def login(self, user, pwd):
         if FakeSMTP.behavior == "auth":
             raise smtplib.SMTPAuthenticationError(535, b"Username and Password not accepted")
+        if FakeSMTP.behavior == "disconnect_login":  # what real Gmail did with a wrong app password
+            raise smtplib.SMTPServerDisconnected("Connection unexpectedly closed")
 
     def send_message(self, msg):
         if FakeSMTP.behavior == "refused":
             raise smtplib.SMTPRecipientsRefused({msg["To"]: (550, b"No such user")})
+        if FakeSMTP.behavior == "disconnect_send":
+            raise smtplib.SMTPServerDisconnected("Connection unexpectedly closed")
         FakeSMTP.sent.append(msg)
 
 
@@ -84,6 +88,11 @@ leaked = PWD.replace(" ", "") in str(r)
 results.append(("B08 password never in output", "False", str(leaked), not leaked))
 FakeSMTP.behavior = "refused"
 case("B09 recipient refused by Gmail", "error:recipient_refused")
+FakeSMTP.behavior = "disconnect_login"
+r = case("B10 disconnect during sign-in (real Gmail case)", "error:login_failed")
+results.append(("B11 ...says retrying will not help", "True", str("will not help" in r["message"]), "will not help" in r["message"]))
+FakeSMTP.behavior = "disconnect_send"
+case("B12 disconnect while sending -> transient", "error:smtp_error")
 
 # ---------------- Part C: real network failure ----------------
 mod.smtplib.SMTP_SSL = real_smtp

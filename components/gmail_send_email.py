@@ -150,22 +150,41 @@ def send_guarded_email(
         return {"status": "error", "error_code": code, "recipient_type": rtype, "to": shown_recipient,
                 "message": message}
 
+    # Stage 1 - connect. Failures here are transient network problems.
     try:
-        with smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=timeout_s, context=ssl.create_default_context()) as smtp:
-            smtp.login(sender, password)
-            smtp.send_message(msg)
-    except smtplib.SMTPAuthenticationError:
-        return _error("auth_failed", "Gmail rejected the sender credentials (check GMAIL_USER / GMAIL_APP_PASSWORD).")
-    except smtplib.SMTPRecipientsRefused:
-        return _error("recipient_refused", "Gmail refused the recipient address.")
-    except (smtplib.SMTPSenderRefused, smtplib.SMTPDataError):
-        return _error("send_rejected", "Gmail rejected the message.")
+        smtp = smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=timeout_s, context=ssl.create_default_context())
     except (socket.timeout, TimeoutError):
-        return _error("timeout", "The connection to Gmail timed out.")
-    except smtplib.SMTPException as exc:
-        return _error("smtp_error", f"Gmail SMTP error: {type(exc).__name__}.")
+        return _error("timeout", "The connection to Gmail timed out. This is usually temporary.")
     except OSError as exc:
-        return _error("network_error", f"Could not reach the Gmail server ({type(exc).__name__}).")
+        return _error("network_error", f"Could not reach the Gmail server ({type(exc).__name__}). This is usually temporary.")
+
+    with smtp:
+        # Stage 2 - sign in. Gmail may reject a wrong password with 535 OR simply drop the
+        # connection; either way it is a configuration problem, and retrying will not help.
+        try:
+            smtp.login(sender, password)
+        except smtplib.SMTPAuthenticationError:
+            return _error("auth_failed", "Gmail rejected the sender credentials. Check GMAIL_USER / "
+                                         "GMAIL_APP_PASSWORD - retrying will not help.")
+        except (socket.timeout, TimeoutError):
+            return _error("timeout", "The connection to Gmail timed out during sign-in. This is usually temporary.")
+        except (smtplib.SMTPException, OSError) as exc:
+            return _error("login_failed", f"Gmail refused the sign-in ({type(exc).__name__}). Check GMAIL_USER / "
+                                          "GMAIL_APP_PASSWORD - retrying will not help.")
+
+        # Stage 3 - send.
+        try:
+            smtp.send_message(msg)
+        except smtplib.SMTPRecipientsRefused:
+            return _error("recipient_refused", "Gmail refused the recipient address.")
+        except (smtplib.SMTPSenderRefused, smtplib.SMTPDataError):
+            return _error("send_rejected", "Gmail rejected the message.")
+        except (socket.timeout, TimeoutError):
+            return _error("timeout", "Gmail timed out while sending; the email may or may not have been delivered.")
+        except smtplib.SMTPException as exc:
+            return _error("smtp_error", f"Gmail SMTP error while sending ({type(exc).__name__}). This is usually temporary.")
+        except OSError as exc:
+            return _error("network_error", f"Network error while sending ({type(exc).__name__}). This is usually temporary.")
 
     return {
         "status": "sent",
